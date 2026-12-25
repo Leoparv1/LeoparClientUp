@@ -1,0 +1,151 @@
+name: Build
+
+on:
+  push:
+    branches: [main, master]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build (Fabric 1.21.11)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    outputs:
+      version: ${{ steps.proj.outputs.version }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      # Repodaki kaynak zip'lerinden surumu EN YUKSEK olani acar.
+      # Zip yoksa repoya acik halde yuklenmis projeyi derler.
+      - name: Projeyi bul
+        id: proj
+        shell: bash
+        run: |
+          best_zip=""
+          best_ver=""
+          while IFS= read -r z; do
+            v=$({ unzip -p "$z" '*gradle.properties' 2>/dev/null || true; } | sed -n 's/^mod_version=//p' | tr -d '\r' | sed -n '1p')
+            [ -n "$v" ] || continue   # mod kaynagi degil (texture pack vb.)
+            echo "Kaynak zip: $z (surum $v)"
+            if [ -z "$best_ver" ] || [ "$(printf '%s\n%s\n' "$best_ver" "$v" | sort -V | tail -n 1)" = "$v" ]; then
+              best_ver="$v"
+              best_zip="$z"
+            fi
+          done < <(find . -maxdepth 2 -iname '*.zip' -not -path './.git/*' | sort)
+
+          root="."
+          if [ -n "$best_zip" ]; then
+            echo "Derlenecek zip: $best_zip"
+            rm -rf _acilan
+            unzip -q -o "$best_zip" -d _acilan
+            root="_acilan"
+          fi
+
+          settings=$(find "$root" -maxdepth 4 -name settings.gradle -not -path './.git/*' \
+            | awk '{ print length($0), $0 }' | sort -n | sed -n '1p' | cut -d' ' -f2-)
+          if [ -z "$settings" ]; then
+            echo "::error::settings.gradle bulunamadi. Kaynak zip'i repoya yukle."
+            ls -la
+            exit 1
+          fi
+
+          dir=$(dirname "$settings")
+          version=$(sed -n 's/^mod_version=//p' "$dir/gradle.properties" | tr -d '\r' | sed -n '1p')
+          echo "Proje: $dir  surum: $version"
+          echo "dir=$dir" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: JDK 21 kur
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: 21
+
+      # Loom 1.14 icin Gradle 9.2+ gerekir.
+      - name: Gradle kur
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          gradle-version: 9.2.1
+          cache-provider: basic
+
+      - name: Derle
+        shell: bash
+        working-directory: ${{ steps.proj.outputs.dir }}
+        run: gradle build --console=plain 2>&1 | tee "$RUNNER_TEMP/build.log"
+
+      # Derleme patlarsa ilk hatalari calistirma sayfasinin en ustune yazar.
+      - name: Hatalari ozetle
+        if: failure()
+        shell: bash
+        run: |
+          log="$RUNNER_TEMP/build.log"
+          [ -f "$log" ] || exit 0
+          {
+            echo "### Derleme hatalari"
+            echo '```'
+            grep -A3 "error:" "$log" | sed -n '1,80p' || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Jar dogrula
+        shell: bash
+        working-directory: ${{ steps.proj.outputs.dir }}
+        run: |
+          jar=$(find build/libs -name 'leopar-client-*.jar' ! -name '*-sources.jar' | sed -n '1p')
+          if [ -z "$jar" ]; then
+            echo "::error::Jar uretilmedi"
+            exit 1
+          fi
+          echo "Jar: $jar"
+          unzip -l "$jar" | grep -E 'fabric.mod.json|net/leopar/client/LeoparClient.class'
+          if unzip -p "$jar" fabric.mod.json | grep -q '\${version}'; then
+            echo "::error::fabric.mod.json icindeki surum acilmamis"
+            exit 1
+          fi
+
+      - name: Jar'i yukle
+        uses: actions/upload-artifact@v7
+        with:
+          name: leopar-client-${{ steps.proj.outputs.version }}
+          path: |
+            ${{ steps.proj.outputs.dir }}/build/libs/*.jar
+            !${{ steps.proj.outputs.dir }}/build/libs/*-sources.jar
+          if-no-files-found: error
+          retention-days: 30
+
+  # v3.8.0 gibi bir etiket (tag) atinca on-surum (pre-release) olusturur.
+  release:
+    name: Release (pre-release)
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Jar'i indir
+        uses: actions/download-artifact@v8
+        with:
+          name: leopar-client-${{ needs.build.outputs.version }}
+          path: dist
+
+      - name: GitHub Release olustur
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh release create "$TAG" dist/*.jar \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "Leopar Client $TAG" \
+            --prerelease \
+            --generate-notes
